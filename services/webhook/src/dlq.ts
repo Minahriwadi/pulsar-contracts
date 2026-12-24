@@ -9,8 +9,8 @@
  *
  * Storage
  * -------
- * Entries are persisted to the `dlq_entries` database table (see
- * services/webhook/migrations/001_create_dlq_entries.sql) via the shared
+ * Entries are persisted to the `dlq_entries` database table (created by
+ * `initStore` in store.ts) via the shared
  * pg Pool.  This ensures permanently failed deliveries survive process
  * restarts and can still be replayed through the admin API afterwards.
  *
@@ -43,6 +43,8 @@ export const DLQ_ALERT_THRESHOLD =
 export interface DlqEntry {
   /** Unique identifier for this DLQ entry. */
   id: string;
+  /** Merchant whose secret signs a replay; absent on entries that predate signing. */
+  merchantAddress?: string;
   /** The target URL that could not be reached. */
   url: string;
   /** The payload that failed to deliver. */
@@ -119,6 +121,7 @@ function generateId(): string {
 
 interface DlqRow {
   id: string;
+  merchant_address: string | null;
   url: string;
   payload: WebhookPayload;
   first_attempt_at: string | Date;
@@ -137,6 +140,7 @@ function toIso(value: string | Date): string {
 function rowToEntry(row: DlqRow): DlqEntry {
   return {
     id: row.id,
+    merchantAddress: row.merchant_address ?? undefined,
     url: row.url,
     payload: row.payload,
     firstAttemptAt: toIso(row.first_attempt_at),
@@ -177,7 +181,7 @@ function rowToAuditEntry(row: DlqReplayAuditRow): DlqReplayAuditEntry {
  */
 export async function loadOpenEntries(): Promise<DlqEntry[]> {
   const { rows } = await getPool().query<DlqRow>(
-    `SELECT id, url, payload, first_attempt_at, failed_at, attempts,
+    `SELECT id, merchant_address, url, payload, first_attempt_at, failed_at, attempts,
             last_error, last_replay_at, replay_attempts, replayed
        FROM dlq_entries
       WHERE replayed = false
@@ -201,6 +205,7 @@ export async function loadOpenEntries(): Promise<DlqEntry[]> {
  * wire this to your alerting integration.
  */
 export async function enqueue(
+  merchantAddress: string,
   url: string,
   payload: WebhookPayload,
   attempts: number,
@@ -209,6 +214,7 @@ export async function enqueue(
 ): Promise<DlqEntry> {
   const entry: DlqEntry = {
     id: generateId(),
+    merchantAddress,
     url,
     payload,
     firstAttemptAt,
@@ -221,8 +227,8 @@ export async function enqueue(
   await getPool().query(
     `INSERT INTO dlq_entries
        (id, url, payload, first_attempt_at, failed_at, attempts,
-        last_error, last_replay_at, replay_attempts, replayed)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        last_error, last_replay_at, replay_attempts, replayed, merchant_address)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
     [
       entry.id,
       entry.url,
@@ -234,6 +240,7 @@ export async function enqueue(
       entry.lastReplayAt ?? null,
       entry.replayAttempts,
       false,
+      merchantAddress,
     ],
   );
 
@@ -253,7 +260,7 @@ export async function enqueue(
  */
 export async function getEntry(id: string): Promise<DlqEntry | undefined> {
   const { rows } = await getPool().query<DlqRow>(
-    `SELECT id, url, payload, first_attempt_at, failed_at, attempts,
+    `SELECT id, merchant_address, url, payload, first_attempt_at, failed_at, attempts,
             last_error, last_replay_at, replay_attempts, replayed
        FROM dlq_entries
       WHERE id = $1`,
@@ -270,7 +277,7 @@ export async function getEntry(id: string): Promise<DlqEntry | undefined> {
 export async function listEntries(urlPrefix?: string): Promise<DlqEntry[]> {
   const { rows } = urlPrefix
     ? await getPool().query<DlqRow>(
-        `SELECT id, url, payload, first_attempt_at, failed_at, attempts,
+        `SELECT id, merchant_address, url, payload, first_attempt_at, failed_at, attempts,
                 last_error, last_replay_at, replay_attempts, replayed
            FROM dlq_entries
           WHERE url LIKE $1
@@ -278,7 +285,7 @@ export async function listEntries(urlPrefix?: string): Promise<DlqEntry[]> {
         [`${urlPrefix}%`],
       )
     : await getPool().query<DlqRow>(
-        `SELECT id, url, payload, first_attempt_at, failed_at, attempts,
+        `SELECT id, merchant_address, url, payload, first_attempt_at, failed_at, attempts,
                 last_error, last_replay_at, replay_attempts, replayed
            FROM dlq_entries
           ORDER BY failed_at DESC`,
@@ -316,7 +323,7 @@ export async function markReplayAttempt(
         SET last_replay_at = $2,
             replay_attempts = replay_attempts + 1
       WHERE id = $1
-      RETURNING id, url, payload, first_attempt_at, failed_at, attempts,
+      RETURNING id, merchant_address, url, payload, first_attempt_at, failed_at, attempts,
                 last_error, last_replay_at, replay_attempts, replayed`,
     [id, new Date().toISOString()],
   );
