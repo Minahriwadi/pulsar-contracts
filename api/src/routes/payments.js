@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: MIT
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { nativeToScVal, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { invoke, view, validateStellarAddress } from "../contractClient.js";
 import { CircuitOpenError } from "../circuitBreaker.js";
 
+// Version-agnostic payments router. Mount under a versioned prefix, e.g.
+// app.use("/api/v1/payments", paymentsRouter) and later "/api/v2/payments".
 const router = Router();
 
 const PAYMENTS_RPM = parseInt(process.env.RATE_LIMIT_PAYMENTS_RPM, 10) || 20;
@@ -39,7 +42,7 @@ function res_getRequestId(req) {
 }
 
 /**
- * POST /api/payments
+ * POST /api/v1/payments (mounted at /api/v1/payments; version-agnostic router)
  * Headers: { Idempotency-Key }
  * Body: { payer, order: { order_id, merchant_address, payer, token, amount, description, expires_at }, signature }
  */
@@ -90,7 +93,7 @@ const MAX_BATCH_SIZE = 50;
 const MAX_PAGE_SIZE = parseInt(process.env.MAX_PAGE_SIZE, 10) || 100;
 
 /**
- * POST /api/payments/batch
+ * POST /api/v1/payments/batch (mounted at /api/v1/payments; version-agnostic router)
  * Body: { payer, orders: [{ order_id, merchant_address, payer, token, amount, description, expires_at, signature }] }
  * Accepts up to 50 orders; each is submitted as a separate Soroban transaction.
  */
@@ -150,7 +153,7 @@ router.post("/batch", async (req, res, next) => {
 });
 
 /**
- * GET /api/payments/:id
+ * GET /api/v1/payments/:id (mounted at /api/v1/payments; version-agnostic router)
  * Query: { caller }
  */
 router.get("/:id", async (req, res, next) => {
@@ -179,7 +182,7 @@ router.get("/:id", async (req, res, next) => {
 });
 
 /**
- * GET /api/payments
+ * GET /api/v1/payments (mounted at /api/v1/payments; version-agnostic router)
  * Query: { merchant, cursor, limit, date_start, date_end, amount_min, amount_max, status, sort_field, sort_order, format }
  * When format=csv, returns a CSV attachment instead of JSON.
  */
@@ -279,3 +282,4 @@ function buildFilter({ date_start, date_end, amount_min, amount_max, status }) {
 
 export { toCsv, csvEscape, CSV_COLUMNS };
 export default router;
+export { router as paymentsRouter };

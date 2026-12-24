@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: MIT
 import { pathToFileURL } from "node:url";
-import { createApp } from "./app.js";
+import { buildCorsOptions, createApp } from "./app.js";
 
 export { buildCorsOptions, createApp } from "./app.js";
 
