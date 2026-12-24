@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 import { test, expect, Page } from "@playwright/test";
 
 const TEST_PUBLIC_KEY = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
