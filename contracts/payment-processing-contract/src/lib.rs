@@ -1380,6 +1380,50 @@ impl PaymentContract {
         Ok(refund)
     }
 
+    /// Initiate a refund for a completed payment (SC-057).
+    ///
+    /// Rejects initiation when the payment is already fully refunded, so no
+    /// extraneous `RefundRecord` is created for a payment with no remaining
+    /// refundable amount.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no payment exists for `order_id`.
+    /// - [`PaymentError::PaymentFullyRefunded`] if the payment's status is
+    ///   [`PaymentStatus::FullyRefunded`].
+    pub fn initiate_refund(
+        env: Env,
+        caller: Address,
+        order_id: Bytes,
+        amount: i128,
+    ) -> Result<Bytes, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        caller.require_auth();
+        let payment =
+            storage::get_payment(&env, &order_id).ok_or(PaymentError::PaymentNotFound)?;
+        if payment.status == PaymentStatus::FullyRefunded {
+            return Err(PaymentError::PaymentFullyRefunded);
+        }
+        if caller != payment.payer && caller != payment.merchant_address {
+            return Err(PaymentError::Unauthorized);
+        }
+        helper::validate_amount(amount)?;
+        let refund_id = Bytes::from_slice(&env, &order_id);
+        let refund = RefundRecord {
+            refund_id: refund_id.clone(),
+            order_id: order_id.clone(),
+            amount,
+            status: RefundStatus::Pending,
+            requested_at: env.ledger().timestamp(),
+        };
+        storage::save_refund(&env, &refund);
+        env.events().publish(
+            (String::from_str(&env, "refund_initiated"),),
+            (refund_id.clone(), order_id, amount),
+        );
+        Ok(refund_id)
+    }
+
     /// Process multiple payments from the same payer in a single contract
     /// invocation (MISC-011), avoiding the fee/latency overhead of one
     /// transaction per payment (e.g. a marketplace collecting several
