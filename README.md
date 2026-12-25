@@ -23,6 +23,7 @@ coordinated disclosure, and the current [rewards and recognition policy](SECURIT
 | [Contract ABI (JSON)](docs/contract-abi.json) | Machine-readable ABI for tooling and code generation |
 | [Idempotency Guide](docs/IDEMPOTENCY_GUIDE.md) | Handling network retries and `PaymentAlreadyExists` safely |
 | [Subscription Guide](docs/SUBSCRIPTION_GUIDE.md) | Recurring-payment lifecycle and the off-chain scheduler requirements |
+| [Payer Guide](docs/PAYER_GUIDE.md) | User guide for the payer dashboard — connecting Freighter, viewing payment history, understanding statuses, and requesting refunds |
 | [Glossary](docs/GLOSSARY.md) | Definitions of Pulsar, Stellar and Soroban terms |
 | [Governance](docs/GOVERNANCE.md) | Process for proposing, reviewing, and approving contract parameter changes |
 | [Privacy & GDPR Considerations](docs/PRIVACY.md) | On-chain personal data, controller/processor roles, legal basis, data subject rights, and integrator recommendations |
