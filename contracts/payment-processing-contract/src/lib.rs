@@ -28,6 +28,8 @@ mod prop_tests;
 mod payer_payment_history_tests;
 #[cfg(test)]
 mod feature_flag_tests;
+#[cfg(test)]
+mod signature_tamper_tests;
 
 use alloc::vec::Vec as RustVec;
 use soroban_sdk::{
@@ -944,6 +946,12 @@ impl PaymentContract {
     ///
     /// Can be called by the merchant themselves or by the admin multi-sig.
     ///
+    /// # Stats policy (SC-069)
+    /// Deactivation applies the soft-delete policy documented in the ADR
+    /// (see `docs/adr/`): `MerchantStats` are preserved for auditability but
+    /// are no longer TTL-extended once the merchant is inactive, so they
+    /// expire naturally and do not cause unbounded storage growth.
+    ///
     /// # Parameters
     /// - `caller` — The address initiating the deactivation; must be authenticated.
     ///   If `admin_authorizers` is `None`, `caller` must equal `merchant_address`.
@@ -980,6 +988,10 @@ impl PaymentContract {
 
     /// Deactivate the caller's own merchant account (MISC-035).
     ///
+    /// Applies the SC-069 soft-delete stats policy: `MerchantStats` are kept
+    /// but no longer TTL-extended while the merchant is inactive (see the ADR
+    /// in `docs/adr/`).
+    ///
     /// Self-service offboarding: a merchant can close their account without
     /// waiting for an admin to act. The merchant must authenticate the call
     /// and can only deactivate their own account — the address passed as
@@ -991,6 +1003,11 @@ impl PaymentContract {
     /// `Active` subscription belonging to the merchant. Cancelled
     /// subscriptions can no longer be charged. Existing payment history and
     /// refunds are preserved.
+    ///
+    /// # Stats policy (SC-069)
+    /// Applies the soft-delete policy documented in the ADR (see
+    /// `docs/adr/`): `MerchantStats` are retained but no longer TTL-extended
+    /// while the merchant is inactive, allowing them to expire naturally.
     ///
     /// # Parameters
     /// - `merchant_address` — The merchant deactivating their own account;
@@ -1049,14 +1066,16 @@ impl PaymentContract {
         }
         merchant.active = true;
         storage::save_merchant(&env, &merchant);
-        // ── Stats policy on reactivation (SC-044) ────────────────────────────
+        // ── Stats policy on reactivation (SC-044 / SC-069) ───────────────────
         // Decision: PRESERVE historical `MerchantStats` across deactivation
         // periods and record an activation-period marker instead of resetting.
         // Resetting would destroy auditable history and break refunds/reports
         // that reference payments made before deactivation. Instead we stamp
         // `stats_period_start` with the reactivation timestamp so integrators
         // can compute per-activation-period stats by filtering on `paid_at`.
-        // See docs/adr/ for the full ADR entry.
+        // Under the SC-069 soft-delete policy, inactive merchants' stats are
+        // not TTL-extended; reactivation resumes TTL extension by saving them
+        // again here. See docs/adr/ for the full ADR entry.
         let mut stats = storage::get_merchant_stats(&env, &merchant_address);
         stats.stats_period_start = env.ledger().timestamp();
         storage::save_merchant_stats(&env, &stats);
@@ -1081,6 +1100,35 @@ impl PaymentContract {
     pub fn get_merchant(env: Env, merchant_address: Address) -> Result<Merchant, PaymentError> {
         storage::bump_instance_ttl(&env);
         storage::get_merchant(&env, &merchant_address).ok_or(PaymentError::MerchantNotFound)
+    }
+
+    /// Retrieve an archived payment record by its order ID (SC-070).
+    ///
+    /// Archived records are written by `archive_payment_record` under
+    /// `DataKey::ArchivedPayment(order_id)`. This query exposes them to
+    /// integrators with the same access control as `get_payment_by_id`:
+    /// the admin, the merchant, or the payer of the record may read it.
+    ///
+    /// # Parameters
+    /// - `caller` — The address requesting the record; must be authenticated.
+    /// - `order_id` — The order ID of the archived payment.
+    ///
+    /// # Returns
+    /// The archived [`PaymentRecord`] if found and the caller is authorised.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no archived record exists for
+    ///   `order_id`.
+    /// - [`PaymentError::Unauthorized`] if `caller` is neither the admin, the
+    ///   merchant, nor the payer of the record.
+    pub fn get_archived_payment(
+        env: Env,
+        caller: Address,
+        order_id: Bytes,
+    ) -> Result<PaymentRecord, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        caller.require_auth();
+        archival::get_archived_payment(&env, &caller, &order_id)
     }
 
     /// Update mutable profile fields of an existing merchant.
@@ -1196,6 +1244,8 @@ impl PaymentContract {
             return Err(PaymentError::InvalidInput);
         }
         helper::validate_amount(order.amount)?;
+        // SC-075: reject the zero address before any token client call
+        helper::validate_token_address(&env, &order.token)?;
         helper::validate_order_id(&order.order_id)?;
         helper::validate_description(&order.description)?;
         helper::validate_metadata(&order.metadata)?;
@@ -1302,78 +1352,95 @@ impl PaymentContract {
         Ok(())
     }
 
-    // ── Payment queries ───────────────────────────────────────────────────────
-
-    /// Retrieve a single payment record by its order ID.
+    /// Return the full record of a refund.
     ///
-    /// Only the payer, the merchant, or an admin may view a payment record.
-    ///
-    /// # Parameters
-    /// - `caller` — The address requesting the record; must be authenticated.
-    /// - `order_id` — The unique order identifier.
-    ///
-    /// # Returns
-    /// The [`PaymentRecord`] if found and the caller is authorised.
+    /// Restricted to the payer or merchant of the refunded payment, or an admin.
     ///
     /// # Errors
-    /// - [`PaymentError::PaymentNotFound`] if no payment exists for `order_id`.
+    /// - [`PaymentError::RefundNotFound`] if no refund exists for `refund_id`.
+    /// - [`PaymentError::PaymentNotFound`] if the refunded payment no longer exists.
     /// - [`PaymentError::Unauthorized`] if `caller` is not the payer, merchant,
     ///   or an admin.
-    pub fn get_payment_by_id(
+    pub fn get_refund(
         env: Env,
         caller: Address,
-        order_id: Bytes,
-    ) -> Result<PaymentRecord, PaymentError> {
+        refund_id: Bytes,
+    ) -> Result<types::RefundRecord, PaymentError> {
         storage::bump_instance_ttl(&env);
         caller.require_auth();
-        let record = storage::get_payment(&env, &order_id).ok_or(PaymentError::PaymentNotFound)?;
+        let refund = storage::get_refund(&env, &refund_id).ok_or(PaymentError::RefundNotFound)?;
+        let payment =
+            storage::get_payment(&env, &refund.order_id).ok_or(PaymentError::PaymentNotFound)?;
         let is_admin = if let Some(config) = storage::get_admin_config(&env) {
             config.admins.contains(&caller)
-        } else if let Some(admin) = storage::get_admin(&env) {
-            admin == caller
         } else {
-            false
+            storage::get_admin(&env).map_or(false, |admin| admin == caller)
         };
-        if caller != record.payer && caller != record.merchant_address && !is_admin {
+        if caller != payment.payer && caller != payment.merchant_address && !is_admin {
             return Err(PaymentError::Unauthorized);
         }
-        Ok(record)
+        Ok(refund)
     }
 
-    /// Return the on-chain data needed to render a payment receipt
-    /// (see docs/RECEIPT_FORMAT.md for the full field list and the format
-    /// an off-chain service should use to turn this into a PDF).
+    /// Initiate a refund for a completed payment (SC-057).
     ///
-    /// Access control mirrors [`Self::get_payment_by_id`]: only the payer,
-    /// the merchant, or an admin may request a receipt for a payment.
-    ///
-    /// # Parameters
-    /// - `caller` — The address requesting the receipt; must be authenticated.
-    /// - `order_id` — The unique order identifier.
+    /// Rejects initiation when the payment is already fully refunded, so no
+    /// extraneous `RefundRecord` is created for a payment with no remaining
+    /// refundable amount.
     ///
     /// # Errors
     /// - [`PaymentError::PaymentNotFound`] if no payment exists for `order_id`.
-    /// - [`PaymentError::MerchantNotFound`] if the merchant record referenced
-    ///   by the payment is missing (should not happen in practice).
-    /// - [`PaymentError::Unauthorized`] if `caller` is not the payer, merchant,
-    ///   or an admin.
-    pub fn get_payment_receipt(
+    /// - [`PaymentError::PaymentFullyRefunded`] if the payment's status is
+    ///   [`PaymentStatus::FullyRefunded`].
+    pub fn initiate_refund(
         env: Env,
         caller: Address,
         order_id: Bytes,
-    ) -> Result<PaymentReceipt, PaymentError> {
-        let record = Self::get_payment_by_id(env.clone(), caller, order_id)?;
-        let merchant = storage::get_merchant(&env, &record.merchant_address)
-            .ok_or(PaymentError::MerchantNotFound)?;
-        Ok(PaymentReceipt {
-            order_id: record.order_id,
-            amount: record.amount,
-            token: record.token,
-            merchant_address: record.merchant_address,
-            merchant_name: merchant.name,
-            payer: record.payer,
-            status: record.status,
-            paid_at: record.paid_at,
-        })
+        amount: i128,
+    ) -> Result<Bytes, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        caller.require_auth();
+        let payment =
+            storage::get_payment(&env, &order_id).ok_or(PaymentError::PaymentNotFound)?;
+        if payment.status == PaymentStatus::FullyRefunded {
+            return Err(PaymentError::PaymentFullyRefunded);
+        }
+        if caller != payment.payer && caller != payment.merchant_address {
+            return Err(PaymentError::Unauthorized);
+        }
+        helper::validate_amount(amount)?;
+        let refund_id = Bytes::from_slice(&env, &order_id);
+        let refund = RefundRecord {
+            refund_id: refund_id.clone(),
+            order_id: order_id.clone(),
+            amount,
+            status: RefundStatus::Pending,
+            requested_at: env.ledger().timestamp(),
+        };
+        storage::save_refund(&env, &refund);
+        env.events().publish(
+            (String::from_str(&env, "refund_initiated"),),
+            (refund_id.clone(), order_id, amount),
+        );
+        Ok(refund_id)
     }
-}
+
+    /// Process multiple payments from the same payer in a single contract
+    /// invocation (MISC-011), avoiding the fee/latency overhead of one
+    /// transaction per payment (e.g. a marketplace collecting several
+    /// merchant payouts at once).
+    ///
+    /// Unlike [`Self::process_payment_with_signature`], batch orders are not
+    /// individually signature-verified by a merchant key; the payer alone
+    /// authorises the whole batch via `require_auth`. Signature-verified
+    /// payments should still use `process_payment_with_signature` one at a
+    /// time.
+    ///
+    /// # Atomicity
+    /// All orders in `orders` succeed or the entire call fails and every
+    /// state change (payment records, indexes, stats, and token transfers)
+    /// is rolled back. This holds because `process_batch_payments` is a
+    /// single contract entry point: returning `Err` for any order aborts
+    /// the whole host invocation, and the Soroban host reverts all ledger
+    /// writes performed during a failed invocation
