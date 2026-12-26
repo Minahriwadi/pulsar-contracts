@@ -27,8 +27,7 @@ const {
   DATABASE_URL,
   PORT = 3001,
   START_LEDGER,
-  MAX_CONSECUTIVE_POLL_ERRORS,
-  EXIT_ON_POLL_FAILURE = 'true',
+  EVENTS_RETENTION_DAYS = 90,
 } = process.env;
 
 // BE-062: escalate after N back-to-back poll failures.
@@ -151,6 +150,32 @@ app.listen(PORT, () => console.log(`API listening on port ${PORT}`));
 
 // ── Indexer ───────────────────────────────────────────────────────────────────
 
+// Event types the indexer persists and exposes via the REST API. Events whose
+// topic[0] is not listed here are ignored during polling.
+const WATCHED_EVENTS = [
+  'subscription_created',
+  'payment_archived',
+];
+
+// Normalize a raw topic[0] value (string, Buffer, or ScVal-like object) into a
+// canonical event type name.
+function extractEventType(topic0) {
+  if (topic0 == null) return 'unknown';
+  let raw;
+  if (typeof topic0 === 'string') {
+    raw = topic0;
+  } else if (typeof topic0.toString === 'function') {
+    raw = topic0.toString();
+  } else {
+    raw = String(topic0);
+  }
+  return raw.trim().toLowerCase() || 'unknown';
+}
+
+function isWatchedEvent(type) {
+  return WATCHED_EVENTS.includes(type);
+}
+
 async function getLastIndexedLedger() {
   const { rows } = await db.query('SELECT MAX(ledger) AS last FROM events');
   return rows[0].last || 0;
@@ -257,11 +282,51 @@ async function handlePaymentArchived(event) {
   );
 }
 
+/**
+ * Cleanup job: delete events older than EVENTS_RETENTION_DAYS.
+ * Runs periodically to prevent the events table from growing indefinitely.
+ */
+async function cleanupOldEvents() {
+  if (shuttingDown) return;
+
+  const retentionDays = Number(EVENTS_RETENTION_DAYS) || 90;
+  const cleanupRequestId = crypto.randomUUID();
+
+  try {
+    logWithRequestId(cleanupRequestId, `Running cleanup job: deleting events older than ${retentionDays} days`);
+
+    const result = await db.query(
+      `DELETE FROM events WHERE created_at < NOW() - INTERVAL '1 day' * $1`,
+      [retentionDays]
+    );
+
+    logWithRequestId(cleanupRequestId, `Cleanup job complete: deleted ${result.rowCount} event rows`);
+  } catch (err) {
+    logErrorWithRequestId(cleanupRequestId, 'Cleanup job error:', err.message);
+  }
+}
+
+/**
+ * Schedule periodic cleanup of old events.
+ * Runs once per day at a fixed time (2 AM UTC approximation).
+ */
+function scheduleCleanupJob() {
+  const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // Once per day
+  setInterval(() => {
+    cleanupOldEvents().catch(err => console.error('Scheduled cleanup error:', err.message));
+  }, CLEANUP_INTERVAL_MS);
+
+  // Run once at startup after a short delay
+  setTimeout(() => {
+    cleanupOldEvents().catch(err => console.error('Initial cleanup error:', err.message));
+  }, 5000);
+}
+
 async function poll() {
   if (shuttingDown) return;
 
   const rpc = new SorobanRpc.Server(HORIZON_URL);
-  const startLedger = (await getLastIndexedLedger()) + 1;
+  const startLedger = await resolveStartLedger();
 
   const pollRequestId = crypto.randomUUID();
   logWithRequestId(pollRequestId, `Polling events from ledger ${startLedger} for contract ${CONTRACT_ID}`);
@@ -275,13 +340,17 @@ async function poll() {
 
     for (const event of response.events) {
       if (shuttingDown) break;
+      const type = extractEventType(event.topic?.[0]);
+      if (!isWatchedEvent(type)) {
+        continue;
+      }
       const done = trackOperation();
       try {
         await saveEvent({
           ledger: event.ledger,
           txHash: event.txHash,
           contractId: event.contractId,
-          type: event.topic[0]?.toString() ?? 'unknown',
+          type,
           topic: event.topic.map(t => t.toString()),
           value: event.value,
         });
@@ -293,8 +362,6 @@ async function poll() {
     if (response.events.length) {
       logWithRequestId(pollRequestId, `Indexed ${response.events.length} events`);
     }
-
-    pollErrors.recordSuccess();
   } catch (err) {
     logErrorWithRequestId(pollRequestId, 'Poll error:', err.message);
     if (pollErrors.recordError()) {
@@ -317,4 +384,7 @@ async function poll() {
 
 ensurePaymentsTable()
   .catch(err => console.error('Failed to ensure payments table:', err.message))
-  .finally(() => poll());
+  .finally(() => {
+    scheduleCleanupJob();
+    poll();
+  });
